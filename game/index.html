@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>When the Mountain Calls — ASCII Roguelike</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1118;color:#e8e3d3;font-family:ui-monospace,Menlo,Consolas,monospace}
+#wrap{width:1280px;height:480px;margin:0 auto;padding:14px 18px;background:radial-gradient(900px 420px at 30% 0,#1c2b38,#0b1118 70%)}
+header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid #c9a227;padding-bottom:6px}
+h1{margin:0;font-size:30px;letter-spacing:2px;color:#f4d35e} .sub{color:#9fc5d8;font-size:15px}
+#main{display:grid;grid-template-columns:730px 1fr;gap:16px;margin-top:10px}
+#map{font-size:25px;line-height:1.08;letter-spacing:6px;white-space:pre;background:#101a22;border:2px solid #38505f;padding:10px 14px;cursor:pointer;user-select:none;overflow:hidden}
+#panel{background:#141f29;border:2px solid #38505f;padding:10px 14px;font-size:16px;line-height:1.35}
+#panel b{color:#f4d35e}.quest{color:#ffd97a}.clue{color:#a8e6a1}.warn{color:#ff9d7a}.good{color:#8be9c9}
+#log{min-height:66px;color:#cfe3ee;border-top:1px dashed #38505f;margin-top:8px;padding-top:7px}
+button{background:#24384a;color:#fff;border:1px solid #c9a227;padding:6px 10px;font:inherit;font-size:14px;cursor:pointer;margin:3px 3px 0 0}
+button:hover{background:#35536e}footer{margin-top:8px;color:#8fa8b8;font-size:13px;display:flex;justify-content:space-between}
+.hp{color:#ff8f8f}.gear{color:#9fd8ff}.big{font-size:22px;color:#f4d35e}
+</style></head><body><div id="wrap">
+<header><h1>^ WHEN THE MOUNTAIN CALLS ^</h1><div class="sub" id="seedline"></div></header>
+<div id="main"><div id="map" title="Click a neighbouring tile to step"></div>
+<div id="panel"></div></div>
+<footer><span>Arrows / WASD move &middot; bump to fight &middot; 1-4 choose &middot; click neighbour / buttons &middot; R new seed</span>
+<span>Credits: original ASCII art &amp; code, made for make.fun</span></footer>
+</div>
+<script>
+"use strict";
+// ---- seeded RNG (mulberry32 over a string hash) ----
+const Q=new URLSearchParams(location.search);
+function hash(s){let h=2166136261;for(const c of String(s)){h^=c.codePointAt(0);h=Math.imul(h,16777619)}return h>>>0}
+function rng(seed){let a=hash(seed);return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const pick=(r,arr)=>arr[Math.floor(r()*arr.length)];
+
+// ---- the nine connected regions of the pass, west (1) to summit (9) ----
+const REGIONS=[
+ {name:"Trailhead",      hazard:null,        foe:"marmot"},
+ {name:"Pine Hollow",    hazard:null,        foe:"pine wolf",   gear:"Iron Pitons"},
+ {name:"Broken Stair",   hazard:"scree",     foe:"stair bandit"},
+ {name:"Wind Shelf",     hazard:null,        foe:"gale harpy",  gear:"Storm Cloak"},
+ {name:"Frozen Ford",    hazard:"ice",       foe:"ice wraith"},
+ {name:"Goat Shrine",    hazard:null,        foe:"shrine goat", gear:"Ember Lantern"},
+ {name:"Ashen Chimney",  hazard:"dark",      foe:"ash imp"},
+ {name:"Cloud Gate",     hazard:"wind",      foe:"gate keeper"},
+ {name:"Summit Hollow",  hazard:null,        foe:"summit beast"}];
+const NEED={scree:"Iron Pitons",ice:"Iron Pitons",wind:"Storm Cloak",dark:"Ember Lantern"};
+const HAZARD_TILE={scree:"%",ice:"~",wind:"=",dark:"#"};
+const QUESTS=[
+ {kind:"relic", verb:"Recover the Sun Bell relic", item:"Sun Bell", glyph:"&"},
+ {kind:"curse", verb:"Break the curse stone",      item:"Curse Stone", glyph:"*"},
+ {kind:"beast", verb:"Drive out the summit beast", item:"Summit Beast", glyph:"B"}];
+const W=30,H=13;
+let S;
+function newRun(seed){
+  const r=rng("quest:"+seed), quest=QUESTS[Math.floor(r()*3)];
+  const target=6+Math.floor(r()*3); // quest waits in Region 7, 8 or 9 (index 6..8)
+  S={seed,quest,target,region:0,x:3,y:6,hp:18,maxhp:18,stam:10,turns:0,
+     gear:[],phase:"out",done:false,dead:false,encounter:null,log:"",visited:new Set([0]),
+     clue:"",taken:new Set(),slain:new Set()};
+  const t=REGIONS[S.target];
+  S.clue=`True clue: three cairns lean east — the ${quest.item} waits in Region ${S.target+1}/9, ${t.name}. Follow the cairns; they never lie.`;
+  S.log="The pass is open. Nine regions lie between you and the summit — and the way back will not be the same.";
+}
+// Deterministic region map: same seed+region+phase always rebuilds the same tiles.
+function regionMap(idx){
+  const r=rng(`${S.seed}:r${idx}:${S.phase}`), g=[];
+  for(let y=0;y<H;y++){g.push([]);for(let x=0;x<W;x++){
+    let c=".";
+    if(y===0||y===H-1||x===0||x===W-1)c="^";
+    else if(r()<0.10)c="^"; else if(r()<0.08)c="T"; else if(r()<0.05)c="o"; // rock, pine, cairn
+    g[y].push(c);}}
+  for(let x=1;x<W-1;x++)g[6][x]=".";               // the old trail always threads through
+  if(idx>0)g[6][0]="<"; if(idx<8)g[6][W-1]=">";    // exits west / east connect the nine
+  const hz=REGIONS[idx].hazard;
+  if(hz)for(let y=1;y<H-1;y++)g[y][15]=HAZARD_TILE[hz]; // hazard wall across the trail, gear-gated
+  if(REGIONS[idx].gear&&!S.taken.has("gear"+idx))g[3][8]="!";
+  if(idx===S.target&&S.phase==="out")g[6][24]=S.quest.glyph;
+  if(S.phase==="return"){ // THE PASS HAS CHANGED: rockfall + meltwater seal the old trail
+    for(let y=1;y<H-1;y++){if(y!==3)g[y][19]="X"; g[y][11]="~";}
+    g[3][19]="."; g[6][11]="~";
+  }
+  return g;
+}
+function foeAt(idx){
+  if(S.slain.has(idx+":"+S.phase)||idx===0)return null;
+  const r=rng(`${S.seed}:foe${idx}:${S.phase}`);
+  return {name:REGIONS[idx].foe,x:20+Math.floor(r()*5),y:3+Math.floor(r()*7),
+          hp:5+idx+(S.phase==="return"?4:0),pow:2+Math.floor(idx/3)+(S.phase==="return"?1:0)};
+}
+function passable(c){return !["^","T","X"].includes(c)}
+function say(m){S.log=m}
+function hurt(n,why){S.hp-=n;say(why+` (-${n} HP)`);if(S.hp<=0){S.hp=0;S.dead=true;S.done=true}}
+function move(dx,dy){
+  if(S.done||S.encounter)return;
+  const nx=S.x+dx,ny=S.y+dy,g=regionMap(S.region),c=g[ny]?.[nx];
+  if(c===undefined)return;
+  const foe=foeAt(S.region);
+  if(foe&&nx===foe.x&&ny===foe.y){startEncounter(foe);return}
+  if(c==="<"||c===">"){
+    const nr=S.region+(c===">"?1:-1);
+    if(nr<0)return;
+    if(S.phase==="return"&&nr===0&&S.region===1){/* handled below */}
+    S.region=nr;S.visited.add(nr);S.x=c===">"?1:W-2;S.y=6;S.turns++;
+    say(`Region ${nr+1}/9 — ${REGIONS[nr].name}.`+(REGIONS[nr].hazard?` ${REGIONS[nr].hazard} ahead: you need ${NEED[REGIONS[nr].hazard]}.`:""));
+    if(S.phase==="return"&&nr===0){S.done=true;say("You are home. The mountain lets you go — this time.")}
+    render();return;
+  }
+  const hz=Object.keys(HAZARD_TILE).find(k=>HAZARD_TILE[k]===c);
+  if(hz&&REGIONS[S.region].hazard===hz&&!S.gear.includes(NEED[hz])){
+    say(`The ${hz} turns you back. Find the ${NEED[hz]} first — gear gates danger here.`);render();return}
+  if(S.phase==="return"&&c==="~"&&!S.gear.includes("Iron Pitons")){hurt(2,"Meltwater sweeps your footing");render();return}
+  if(!passable(c)){say(c==="X"?"Rockfall. The old trail is gone — find the gap the storm left.":"Solid mountain. The trail goes around.");render();return}
+  S.x=nx;S.y=ny;S.turns++;
+  if(c==="!"){const gear=REGIONS[S.region].gear;S.gear.push(gear);S.taken.add("gear"+S.region);
+    say(`Gear found: ${gear}! It opens a hazard further up the pass.`)}
+  else if(c===S.quest.glyph&&S.region===S.target&&S.phase==="out")completeQuest();
+  else if(c==="o")say("A cairn. It leans east, exactly as the clue said. True clue, true way.");
+  render();
+}
+function completeQuest(){
+  S.phase="return";
+  say(`Quest complete: ${S.quest.verb} — done! But the mountain answers: THE PASS HAS CHANGED. Rockfall and meltwater seal the old trail. Get back to Region 1/9 alive.`);
+}
+function startEncounter(foe){
+  S.encounter=foe;
+  say(`Encounter: a ${foe.name} blocks the trail (HP ${foe.hp}, hits for ${foe.pow}). Choose a tactic — every choice costs something.`);
+  render();
+}
+function choose(n){
+  const f=S.encounter;if(!f)return;
+  if(n===1){ // strike: gear makes it strong, foe answers
+    const dmg=S.gear.length?4:2;f.hp-=dmg;
+    if(f.hp<=0){S.slain.add(S.region+":"+S.phase);S.encounter=null;say(`You strike the ${f.name} down (${dmg} dmg). The trail is yours.`)}
+    else hurt(f.pow,`You hit the ${f.name} for ${dmg}; it hits back`);
+  }else if(n===2){ // brace behind gear: safe, but stamina
+    if(S.stam<3){say("Too winded to brace (need 3 stamina). Pick another tactic.");render();return}
+    S.stam-=3;f.hp-=2;
+    if(f.hp<=0){S.slain.add(S.region+":"+S.phase);S.encounter=null;say(`Braced behind your gear, you wear the ${f.name} down unhurt.`)}
+    else say(`You brace (${S.gear[0]||"your pack"} up): no wound, -3 stamina. The ${f.name} tires (HP ${f.hp}).`);
+  }else if(n===3){ // slip past: no fight, but a scrape and stamina
+    S.encounter=null;S.x=Math.min(W-2,f.x+2);S.stam=Math.max(0,S.stam-2);
+    hurt(1,`You slip past the ${f.name}, scraping the rock`);
+  }else{ // retreat west: safe, lose ground
+    S.encounter=null;S.x=Math.max(1,S.x-3);say(`You retreat from the ${f.name}. It keeps the trail — for now.`);
+  }
+  S.turns++;render();
+}
+function render(){
+  const g=regionMap(S.region),foe=S.encounter||foeAt(S.region);
+  if(foe&&!S.done)g[foe.y][foe.x]=foe.name[0].toUpperCase();
+  g[S.y][S.x]="@";
+  document.getElementById("map").textContent=g.map(r=>r.join("")).join("\n");
+  document.getElementById("seedline").textContent=
+    `seed ${S.seed} · Region ${S.region+1}/9 ${REGIONS[S.region].name} · ${S.phase==="out"?"OUTWARD":"RETURN — pass changed"} · turn ${S.turns}`;
+  const outcome=S.dead?`<div class="big">☠ RUN ENDED — YOU DIED</div>Outcome: death in Region ${S.region+1}/9 (${REGIONS[S.region].name}) on turn ${S.turns}. Quest ${S.phase==="return"?"completed, but the return killed you":"unfinished"}. Press R for a new seed.`
+    :S.done?`<div class="big">★ RUN ENDED — YOU WIN</div>Outcome: quest complete and home alive in ${S.turns} turns, HP ${S.hp}/${S.maxhp}. The mountain called; you answered. Press R for a new seed.`:"";
+  const enc=S.encounter?`<div class="warn"><b>ENCOUNTER — ${S.encounter.name}</b> HP ${S.encounter.hp}, hits ${S.encounter.pow}<br>
+    <button onclick="choose(1)">1 Strike (${S.gear.length?4:2} dmg, it hits back)</button>
+    <button onclick="choose(2)">2 Brace with gear (-3 stamina, no wound)</button>
+    <button onclick="choose(3)">3 Slip past (-1 HP, -2 stamina)</button>
+    <button onclick="choose(4)">4 Retreat (lose ground)</button></div>`:"";
+  document.getElementById("panel").innerHTML=
+   `<span class="hp">♥ HP ${S.hp}/${S.maxhp}</span> · stamina ${S.stam} · @ = you<br>
+    <span class="quest"><b>Quest:</b> ${S.quest.verb} (Region ${S.target+1}/9)</span><br>
+    <span class="clue">${S.clue}</span><br>
+    <span class="gear"><b>Gear:</b> ${S.gear.length?S.gear.join(" · "):"none yet — find ! before its hazard"}</span><br>
+    <span>Pass (nine regions): ${[...Array(9)].map((_,i)=>i===S.region?"["+(i+1)+"]":i+1).join("-")}</span>
+    ${S.phase==="return"?'<br><span class="warn"><b>THE PASS HAS CHANGED</b> — X rockfall, ~ meltwater. Reach Region 1/9.</span>':""}
+    ${enc}${outcome}<div id="log">${S.log}</div>
+    <button onclick="restart()">R · New seed</button>`;
+}
+function restart(){newRun(String(Math.floor(Math.random()*99999)));render()}
+// ---- screenshot states: ?shot=cover|encounter|return|end&seed=97 ----
+function shotState(kind){
+  newRun(Q.get("seed")||"97");
+  if(kind==="cover"){S.gear=["Iron Pitons"];S.taken.add("gear1");S.region=1;S.x=6;S.y=6;S.turns=14;
+    S.visited=new Set([0,1]);
+    say("Gear found: Iron Pitons! Ahead: scree and ice they can cross. The cairns lean east — trust the clue.")}
+  if(kind==="encounter"){S.gear=["Iron Pitons","Storm Cloak"];S.taken.add("gear1");S.taken.add("gear3");
+    S.region=4;S.x=18;S.y=6;S.turns=57;S.hp=13;S.visited=new Set([0,1,2,3,4]);
+    const f=foeAt(4);f.x=19;f.y=6;startEncounter(f);
+    say("An ice wraith blocks the Frozen Ford. Every tactic costs something — choose.")}
+  if(kind==="return"){S.gear=["Iron Pitons","Storm Cloak","Ember Lantern"];S.phase="return";
+    S.taken=new Set(["gear1","gear3","gear5"]);S.visited=new Set([0,1,2,3,4,5,6,7]);
+    S.region=5;S.x=14;S.y=6;S.turns=121;S.hp=9;S.stam=6;
+    say("Quest complete: Sun Bell recovered. Now get home alive.")}
+  if(kind==="end"){S.gear=["Iron Pitons","Storm Cloak","Ember Lantern"];S.phase="return";
+    S.taken=new Set(["gear1","gear3","gear5"]);S.visited=new Set([0,1,2,3,4,5,6,7]);
+    S.region=0;S.x=3;S.y=6;S.turns=168;S.hp=6;S.stam=4;S.done=true;
+    say("You are home. The mountain lets you go — this time. Press R for a new seed; death ends a run just as finally.")}
+  render();
+}
+const shot=Q.get("shot");
+if(shot)shotState(shot);else{newRun(Q.get("seed")||String(Math.floor(Math.random()*99999)));render()}
+addEventListener("keydown",e=>{
+  const k=e.key.toLowerCase();
+  if(k==="r"){restart();return}
+  if(S.encounter&&["1","2","3","4"].includes(k)){choose(+k);return}
+  const d={arrowup:[0,-1],w:[0,-1],arrowdown:[0,1],s:[0,1],arrowleft:[-1,0],a:[-1,0],arrowright:[1,0],d:[1,0]}[k];
+  if(d){e.preventDefault();move(d[0],d[1])}
+});
+document.getElementById("map").addEventListener("click",e=>{
+  const r=e.target.getBoundingClientRect();
+  const cx=Math.floor((e.clientX-r.left-14)/24),cy=Math.floor((e.clientY-r.top-10)/27);
+  const dx=Math.sign(cx-S.x),dy=Math.sign(cy-S.y);
+  if(Math.abs(cx-S.x)+Math.abs(cy-S.y)===1)move(dx,dy);
+});
+</script></body></html>
